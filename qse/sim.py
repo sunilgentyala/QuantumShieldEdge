@@ -18,6 +18,7 @@ security only; counted as a non-information-theoretic round).
 from __future__ import annotations
 
 import hmac
+from pathlib import Path
 import math
 import time
 from dataclasses import dataclass, field, asdict
@@ -28,7 +29,7 @@ import torch.nn.functional as F
 
 from . import attacks as atk
 from .crypto import otp_wc as ow
-from .data import assign_clusters, dirichlet_partition, load_cifar10
+from .data import LOADERS, assign_clusters, dirichlet_partition, load_cifar10
 from .defenses import AGGREGATORS
 from .model import SmallCNN, evaluate, get_flat, n_params, set_flat
 from .qkd.keypool import LinkConfig, QKDLink
@@ -45,15 +46,16 @@ def byz_budget(frac: float, n: int) -> int:
     return int(math.floor(frac * n + 0.5))
 
 
-def get_data():
-    if "d" not in _DATA:
-        _DATA["d"] = load_cifar10()
-    return _DATA["d"]
+def get_data(name: str = "cifar10"):
+    if name not in _DATA:
+        _DATA[name] = LOADERS[name]()
+    return _DATA[name]
 
 
 @dataclass
 class SimConfig:
     seed: int = 0
+    dataset: str = "cifar10"          # cifar10 | fmnist | svhn
     n_clients: int = 50
     cluster_sizes: tuple = (13, 12, 13, 12)
     rounds: int = 60
@@ -63,6 +65,7 @@ class SimConfig:
     widths: tuple = (16, 32, 64)
     batch_size: int = 32
     lr: float = 0.05
+    lr_cosine: bool = False          # cosine-decay the local learning rate to 5% of lr over the run
     byz_frac: float = 0.2
     attack: str = "none"             # none | sign_flip | scale | label_flip | alie | min_max | alie_local
     aggregator: str = "fedavg"       # see defenses.AGGREGATORS
@@ -84,10 +87,10 @@ class SimConfig:
     qber_events: tuple = ()          # ((first_round, last_round, qber), ...) transient QBER overrides
 
 
-def _train_leaf(model, flat0, x, y, cfg, gen, flip_labels):
+def _train_leaf(model, flat0, x, y, cfg, gen, flip_labels, lr=None):
     set_flat(model, flat0)
     model.train()
-    opt = torch.optim.SGD(model.parameters(), lr=cfg.lr)
+    opt = torch.optim.SGD(model.parameters(), lr=cfg.lr if lr is None else lr)
     n = len(x)
     steps = cfg.local_steps if cfg.local_steps > 0 else cfg.local_epochs * math.ceil(n / cfg.batch_size)
     perm = torch.randperm(n, generator=gen)
@@ -113,7 +116,7 @@ class Simulation:
         torch.manual_seed(cfg.seed)
         self.rng = np.random.default_rng(cfg.seed)
         self.gen = torch.Generator().manual_seed(cfg.seed)
-        self.xtr, self.ytr, self.xte, self.yte = get_data()
+        self.xtr, self.ytr, self.xte, self.yte = get_data(cfg.dataset)
         self.parts = dirichlet_partition(self.ytr.numpy(), cfg.n_clients, cfg.alpha, self.rng)
         self.clusters = assign_clusters(cfg.n_clients, list(cfg.cluster_sizes), self.rng)
         self.byz = np.zeros(cfg.n_clients, dtype=bool)
@@ -121,6 +124,13 @@ class Simulation:
         if cfg.attack != "none":
             for c, k in zip(self.clusters, self.budget):
                 self.byz[self.rng.choice(c, k, replace=False)] = True
+        self.root = None
+        if cfg.aggregator == "fltrust":  # small clean root set held by the server (drawn after all other rng use)
+            ridx = torch.from_numpy(self.rng.choice(len(self.ytr), 100, replace=False))
+            self.root = (self.xtr[ridx], self.ytr[ridx])
+        self.attack_det = None
+        if cfg.attack == "det_aware":
+            self.attack_det = self._load_detector("vqad", "results/detectors/vqad.npz")
         self.model = SmallCNN(cfg.widths)
         self.P = n_params(self.model)
         self.w_g = get_flat(self.model)
@@ -145,13 +155,17 @@ class Simulation:
                         delay_s=[], density_up_eff=[], auth_fail=0, macs_verified=0)
         self.fp_log: list = []
 
-    def _load_detector(self):
+    def _load_detector(self, kind=None, path=None):
         c = self.cfg
-        if c.aggregator not in ("vqad", "mlp", "linear"):
-            return None
+        if kind is None:
+            if c.aggregator not in ("vqad", "mlp", "linear"):
+                return None
+            kind, path = c.aggregator, c.detector_path
         from .vqad.detector import VQAD, MLPDetector, LogisticDetector
-        det = {"vqad": VQAD, "mlp": MLPDetector, "linear": LogisticDetector}[c.aggregator]()
-        z = np.load(c.detector_path)
+        det = {"vqad": VQAD, "mlp": MLPDetector, "linear": LogisticDetector}[kind]()
+        if not Path(path).is_absolute():
+            path = Path(__file__).resolve().parent.parent / path
+        z = np.load(path)
         with torch.no_grad():
             for p, name in zip(det._params(), sorted(z.files)):
                 p.copy_(torch.tensor(z[name]))
@@ -227,12 +241,13 @@ class Simulation:
                 rates.append(l.last_rate_bps)
 
         # ---- leaf training
+        lr = c.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * (r - 1) / c.rounds))) if c.lr_cosine else c.lr
         U = torch.zeros(n, P)
         for i, cl in enumerate(self.clusters):
             for j in cl:
                 idx = torch.from_numpy(self.parts[j])
                 flip = bool(self.byz[j] and c.attack == "label_flip")
-                U[j] = _train_leaf(self.model, self.w_hat[i], self.xtr[idx], self.ytr[idx], c, self.gen, flip)
+                U[j] = _train_leaf(self.model, self.w_hat[i], self.xtr[idx], self.ytr[idx], c, self.gen, flip, lr)
         # ---- model poisoning (omniscient adversary sees honest updates)
         if c.attack == "alie_local":
             # cluster-local ALIE: statistics, n and m come from the updates the attacked EAN actually receives
@@ -243,6 +258,24 @@ class Simulation:
                 mal = atk.craft("alie", U[cl][~mask], None, len(cl), int(mask.sum()))
                 for j in np.asarray(cl)[mask.numpy()]:
                     U[j] = mal
+        elif c.attack == "det_aware":
+            # white-box detector-aware adversary: per cluster, the largest reversal of the honest mean that the
+            # attacker's own copy of the fingerprint detector does not flag (grid search over magnitudes)
+            for cl in self.clusters:
+                mask = torch.from_numpy(self.byz[cl])
+                if int(mask.sum()) == 0:
+                    continue
+                Uc = U[cl].clone()
+                mu = Uc[~mask].mean(0)
+                dirn = -mu / (mu.norm() + 1e-12)
+                best = mu + 0.0 * dirn
+                for g in torch.logspace(-2, 1.5, 40) * mu.norm():
+                    Uc[mask] = mu + g * dirn
+                    fl = np.asarray(self.attack_det.flag(fingerprints(Uc).numpy()), dtype=bool)
+                    if not fl[mask.numpy()].any():
+                        best = mu + g * dirn
+                for j in np.asarray(cl)[mask.numpy()]:
+                    U[j] = best
         elif c.attack in ("sign_flip", "scale", "alie", "min_max"):
             honest = U[~torch.from_numpy(self.byz)]
             nb = int(self.byz.sum())
@@ -265,8 +298,12 @@ class Simulation:
         for i, cl in enumerate(self.clusters):
             Uc = U[cl]
             f_assumed = max(1, self.budget[i])
+            g0 = None
+            if self.root is not None:
+                g0 = _train_leaf(self.model, self.w_hat[i], self.root[0], self.root[1], c, self.gen, False, lr)
             agg, wt, flags = AGGREGATORS[c.aggregator](
-                Uc, ns[cl], f=f_assumed, detector=self.detector, flagged_weight=c.flagged_weight)
+                Uc, ns[cl], f=f_assumed, detector=self.detector, flagged_weight=c.flagged_weight,
+                server_update=g0)
             truth = self.byz[cl]
             if c.record_fingerprints:
                 self.fp_log.append((r, i, fingerprints(Uc).numpy(), truth.copy()))

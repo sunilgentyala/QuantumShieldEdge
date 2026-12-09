@@ -97,3 +97,65 @@ def assign_clusters(n_clients: int, cluster_sizes: list[int], rng: np.random.Gen
         out.append(np.sort(perm[s:s + sz]))
         s += sz
     return out
+
+
+# ---------------------------------------------------------------------------------------------- extra datasets
+_MD5 = {
+    "train-images-idx3-ubyte.gz": "8d4fb7e6c68d591d4c3dfef9ec88bf0d", "train-labels-idx1-ubyte.gz": "25c81989df183df01b3e8a0aad5dffbe",
+    "t10k-images-idx3-ubyte.gz": "bef4ecab320f06d8554ea6380940ec79", "t10k-labels-idx1-ubyte.gz": "bb300cfdad3c16e7a12a480ee83cd310",
+    "train_32x32.mat": "e26dedcc434d2e4c54c9b2d4a06d8373", "test_32x32.mat": "eb5a983be6a315427106f1b164d9cef3",
+}
+
+
+def _checked(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if hashlib.md5(raw).hexdigest() != _MD5[path.name]:  # published checksums of the official files
+        raise ValueError(f"{path.name}: checksum does not match the official file; refusing to load it")
+    return raw
+
+
+def _to_tensor(x: np.ndarray, mean: float, std: float):
+    t = torch.from_numpy(x).float() / 255.0
+    return ((t - mean) / std).contiguous()
+
+
+def load_fmnist(root: str | Path | None = None):
+    """Fashion-MNIST padded to 32x32 and replicated to 3 channels so the same CNN (and detector) is used."""
+    import gzip
+    root = Path(root) if root else Path(__file__).resolve().parent.parent / "data_cache" / "fmnist"
+
+    def img(name):
+        b = gzip.decompress(_checked(root / name))
+        return np.frombuffer(b, np.uint8, offset=16).reshape(-1, 28, 28)
+
+    def lab(name):
+        return np.frombuffer(gzip.decompress(_checked(root / name)), np.uint8, offset=8).astype(np.int64)
+
+    def prep(x):
+        x = np.pad(x, ((0, 0), (2, 2), (2, 2)))
+        return _to_tensor(x, 0.2860, 0.3530)[:, None].repeat(1, 3, 1, 1)
+
+    return (prep(img("train-images-idx3-ubyte.gz")), torch.from_numpy(lab("train-labels-idx1-ubyte.gz")),
+            prep(img("t10k-images-idx3-ubyte.gz")), torch.from_numpy(lab("t10k-labels-idx1-ubyte.gz")))
+
+
+def load_svhn(root: str | Path | None = None):
+    from scipy.io import loadmat
+    root = Path(root) if root else Path(__file__).resolve().parent.parent / "data_cache" / "svhn"
+
+    def read(name):
+        _checked(root / name)
+        m = loadmat(root / name)
+        x = np.transpose(m["X"], (3, 2, 0, 1))  # (N,3,32,32)
+        y = m["y"].reshape(-1).astype(np.int64) % 10  # label 10 means digit 0
+        return x, y
+
+    (xtr, ytr), (xte, yte) = read("train_32x32.mat"), read("test_32x32.mat")
+    prep = lambda x: ((torch.from_numpy(np.ascontiguousarray(x)).float() / 255.0 - _MEAN_S) / _STD_S).contiguous()
+    return prep(xtr), torch.from_numpy(ytr), prep(xte), torch.from_numpy(yte)
+
+
+_MEAN_S = torch.tensor([0.4377, 0.4438, 0.4728]).view(1, 3, 1, 1)
+_STD_S = torch.tensor([0.1980, 0.2010, 0.1970]).view(1, 3, 1, 1)
+
+LOADERS = {"cifar10": load_cifar10, "fmnist": load_fmnist, "svhn": load_svhn}
